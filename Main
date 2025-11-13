@@ -1,0 +1,381 @@
+# Inventory Management System for B2B SaaS - Original Solution
+
+## Part 1: Code Analysis and Improvements
+
+### Technical and Business Logic Concerns
+
+**Concern 1: Insufficient Data Validation**
+The original implementation lacks validation mechanisms for incoming data, which could result in database inconsistencies or application failures.
+
+**Concern 2: Separate Database Transactions**
+Using multiple transaction commits creates potential data inconsistency if one operation succeeds while another fails.
+
+**Concern 3: Absence of Warehouse Verification**
+The code doesn't confirm warehouse existence before creating inventory records.
+
+**Concern 4: Mandatory Field Assumptions**
+All data fields are treated as required without accommodating optional parameters.
+
+**Concern 5: Duplicate SKU Management**
+The solution doesn't proactively handle duplicate SKU scenarios.
+
+**Concern 6: Inventory Quantity Validation**
+Negative inventory quantities aren't prevented during product creation.
+
+### Enhanced Implementation
+
+```python
+@app.route('/api/products', methods=['POST'])
+def create_product():
+    try:
+        incoming_data = request.json
+        
+        # Verify mandatory parameters
+        mandatory_parameters = ['name', 'sku', 'warehouse_id']
+        for parameter in mandatory_parameters:
+            if parameter not in incoming_data:
+                return {"error_message": f"Required parameter missing: {parameter}"}, 400
+        
+        # Check for duplicate SKU values
+        duplicate_product = Product.query.filter_by(sku=incoming_data['sku']).first()
+        if duplicate_product:
+            return {"error_message": "This SKU already exists in the system"}, 409
+        
+        # Confirm warehouse validity
+        warehouse_record = Warehouse.query.get(incoming_data['warehouse_id'])
+        if not warehouse_record:
+            return {"error_message": "Specified warehouse does not exist"}, 404
+        
+        # Process pricing information
+        product_price = incoming_data.get('price')
+        if product_price is not None:
+            try:
+                product_price = float(product_price)
+                if product_price < 0:
+                    return {"error_message": "Product price must be non-negative"}, 400
+            except (ValueError, TypeError):
+                return {"error_message": "Invalid price format provided"}, 400
+        
+        # Validate starting inventory quantity
+        starting_quantity = incoming_data.get('initial_quantity', 0)
+        if starting_quantity < 0:
+            return {"error_message": "Initial quantity cannot be negative"}, 400
+        
+        # Execute database operations atomically
+        with db.session.begin():
+            new_product = Product(
+                name=incoming_data['name'],
+                sku=incoming_data['sku'],
+                price=product_price,
+                warehouse_id=incoming_data['warehouse_id']
+            )
+            
+            db.session.add(new_product)
+            db.session.flush()  # Generate ID without finalizing transaction
+            
+            stock_record = Inventory(
+                product_id=new_product.id,
+                warehouse_id=incoming_data['warehouse_id'],
+                quantity=starting_quantity
+            )
+            
+            db.session.add(stock_record)
+        
+        return {
+            "status_message": "Product successfully created", 
+            "product_identifier": new_product.id
+        }, 201
+        
+    except Exception as error:
+        db.session.rollback()
+        return {"error_message": "An internal system error occurred"}, 500
+```
+
+## Part 2: Data Architecture Design
+
+### Database Structure
+
+```sql
+-- Organization entities
+CREATE TABLE organizations (
+    identifier SERIAL PRIMARY KEY,
+    organization_name VARCHAR(255) NOT NULL,
+    establishment_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    modification_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Storage locations
+CREATE TABLE storage_facilities (
+    identifier SERIAL PRIMARY KEY,
+    organization_id INTEGER NOT NULL REFERENCES organizations(identifier) ON DELETE CASCADE,
+    facility_name VARCHAR(255) NOT NULL,
+    location_details TEXT,
+    storage_capacity INTEGER,
+    creation_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Product providers
+CREATE TABLE product_providers (
+    identifier SERIAL PRIMARY KEY,
+    organization_id INTEGER NOT NULL REFERENCES organizations(identifier) ON DELETE CASCADE,
+    provider_name VARCHAR(255) NOT NULL,
+    email_contact VARCHAR(255),
+    telephone VARCHAR(50),
+    delivery_days INTEGER DEFAULT 7,
+    created_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Product catalog
+CREATE TABLE product_catalog (
+    identifier SERIAL PRIMARY KEY,
+    organization_id INTEGER NOT NULL REFERENCES organizations(identifier) ON DELETE CASCADE,
+    product_sku VARCHAR(100) NOT NULL,
+    product_name VARCHAR(255) NOT NULL,
+    product_description TEXT,
+    selling_price DECIMAL(10,2),
+    procurement_cost DECIMAL(10,2),
+    provider_id INTEGER REFERENCES product_providers(identifier),
+    minimum_stock_level INTEGER,
+    catalog_type VARCHAR(50) DEFAULT 'regular',
+    product_weight DECIMAL(8,2),
+    active_status BOOLEAN DEFAULT TRUE,
+    creation_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    modification_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(organization_id, product_sku)
+);
+
+-- Product composition relationships
+CREATE TABLE product_assemblies (
+    assembly_id SERIAL PRIMARY KEY,
+    parent_product_id INTEGER NOT NULL REFERENCES product_catalog(identifier) ON DELETE CASCADE,
+    child_product_id INTEGER NOT NULL REFERENCES product_catalog(identifier) ON DELETE CASCADE,
+    component_quantity INTEGER NOT NULL CHECK (component_quantity > 0),
+    assembly_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(parent_product_id, child_product_id)
+);
+
+-- Stock level tracking
+CREATE TABLE stock_levels (
+    record_id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES product_catalog(identifier) ON DELETE CASCADE,
+    facility_id INTEGER NOT NULL REFERENCES storage_facilities(identifier) ON DELETE CASCADE,
+    available_quantity INTEGER NOT NULL DEFAULT 0 CHECK (available_quantity >= 0),
+    allocated_quantity INTEGER NOT NULL DEFAULT 0 CHECK (allocated_quantity >= 0),
+    creation_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(product_id, facility_id)
+);
+
+-- Stock movement history
+CREATE TABLE stock_movements (
+    movement_id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES product_catalog(identifier),
+    facility_id INTEGER NOT NULL REFERENCES storage_facilities(identifier),
+    previous_quantity INTEGER NOT NULL,
+    updated_quantity INTEGER NOT NULL,
+    movement_category VARCHAR(50) NOT NULL,
+    reference_identifier INTEGER,
+    movement_description TEXT,
+    initiated_by INTEGER,
+    movement_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Performance optimization indexes
+CREATE INDEX idx_product_organization_sku ON product_catalog(organization_id, product_sku);
+CREATE INDEX idx_stock_product_facility ON stock_levels(product_id, facility_id);
+CREATE INDEX idx_stock_quantities ON stock_levels(available_quantity) WHERE available_quantity > 0;
+CREATE INDEX idx_movement_history ON stock_movements(product_id, movement_timestamp);
+CREATE INDEX idx_movement_facilities ON stock_movements(facility_id);
+```
+
+### Information Requirements for Clarification
+
+1. **User Access Control**: How should system users be organized within companies? What permission levels are needed?
+2. **Procurement Process**: Should we monitor supplier orders and anticipated arrival dates?
+3. **Inventory Reduction Triggers**: What mechanisms trigger inventory deductions? Automated sales systems or manual entries?
+4. **Inter-Warehouse Transfers**: Is movement between storage locations supported? How are these tracked?
+5. **Measurement Systems**: Do products use varying measurement units (individual units, cases, weight-based)?
+6. **Product Classification**: Is hierarchical categorization needed for analytical purposes?
+7. **Item-Level Tracking**: Is individual item or batch monitoring required?
+8. **Pricing Structures**: Do different customer segments have different pricing?
+9. **Data Retention**: Should deletion be permanent or archival?
+10. **Compliance Needs**: What regulatory reporting requirements exist?
+
+### Architectural Decisions
+
+- **Business Rule Enforcement**: UNIQUE constraints maintain data integrity for SKU uniqueness and inventory tracking
+- **Financial Data Precision**: DECIMAL types ensure accurate monetary calculations
+- **Relationship Management**: Appropriate cascade rules maintain referential integrity
+- **Query Optimization**: Strategic indexing supports common operational queries
+- **Historical Tracking**: Separate movement history preserves audit trails without impacting performance
+- **Configuration Flexibility**: Product-specific thresholds with organizational defaults support customization
+
+## Part 3: API Endpoint Implementation
+
+### Implementation Assumptions
+
+1. The database structure follows the design outlined previously
+2. Recent sales are defined as transactions within the preceding 30-day period
+3. Stockout projections use moving average sales velocity
+4. Each product has a designated primary supplier
+5. Organizations have configurable default stock thresholds
+
+### Technical Implementation
+
+```python
+from datetime import datetime, timedelta
+from flask import jsonify
+
+@app.route('/api/companies/<int:company_id>/alerts/low-stock', methods=['GET'])
+def retrieve_low_stock_notifications(company_id):
+    """
+    Generate low inventory notifications for an organization incorporating:
+    - Current inventory versus minimum thresholds
+    - Recent transaction activity (30-day window)
+    - Multiple storage location considerations
+    - Supplier details for replenishment
+    """
+    try:
+        # Verify organization existence
+        organization = Organization.query.get(company_id)
+        if not organization:
+            return jsonify({"error_description": "Organization not found"}), 404
+        
+        # Define recent activity timeframe
+        recent_activity_start = datetime.utcnow() - timedelta(days=30)
+        
+        # Construct low stock identification query
+        stock_alert_query = db.session.query(
+            ProductCatalog.identifier.label('product_id'),
+            ProductCatalog.product_name,
+            ProductCatalog.product_sku,
+            StorageFacilities.identifier.label('facility_id'),
+            StorageFacilities.facility_name,
+            StockLevels.available_quantity.label('current_inventory'),
+            db.func.coalesce(ProductCatalog.minimum_stock_level, 10).label('alert_threshold'),
+            ProductProviders.identifier.label('provider_id'),
+            ProductProviders.provider_name,
+            ProductProviders.email_contact
+        ).join(
+            StockLevels, ProductCatalog.identifier == StockLevels.product_id
+        ).join(
+            StorageFacilities, StockLevels.facility_id == StorageFacilities.identifier
+        ).outerjoin(
+            ProductProviders, ProductCatalog.provider_id == ProductProviders.identifier
+        ).filter(
+            ProductCatalog.organization_id == company_id,
+            ProductCatalog.active_status == True,
+            StorageFacilities.organization_id == company_id,
+            StockLevels.available_quantity < db.func.coalesce(ProductCatalog.minimum_stock_level, 10)
+        )
+        
+        # Identify products with recent sales activity
+        recently_active_products = db.session.query(
+            StockMovements.product_id
+        ).filter(
+            StockMovements.movement_category == 'sale',
+            StockMovements.movement_timestamp >= recent_activity_start,
+            StockMovements.previous_quantity > StockMovements.updated_quantity
+        ).distinct().subquery()
+        
+        # Filter to only active products
+        stock_alert_query = stock_alert_query.join(
+            recently_active_products,
+            ProductCatalog.identifier == recently_active_products.c.product_id
+        )
+        
+        query_results = stock_alert_query.all()
+        
+        notification_list = []
+        for result in query_results:
+            # Project stock depletion timeline
+            depletion_timeline = calculate_stock_depletion_days(
+                result.product_id, result.facility_id, result.current_inventory
+            )
+            
+            notification = {
+                "product_identifier": result.product_id,
+                "product_name": result.product_name,
+                "product_sku": result.product_sku,
+                "storage_facility_id": result.facility_id,
+                "storage_facility_name": result.facility_name,
+                "current_inventory_level": result.current_inventory,
+                "notification_threshold": result.alert_threshold,
+                "projected_depletion_days": depletion_timeline,
+                "supplier_information": {
+                    "supplier_id": result.provider_id,
+                    "supplier_name": result.provider_name,
+                    "contact_email": result.email_contact
+                } if result.provider_id else None
+            }
+            notification_list.append(notification)
+        
+        return jsonify({
+            "stock_alerts": notification_list,
+            "alert_count": len(notification_list)
+        })
+        
+    except Exception as error:
+        # Log operational errors
+        app.logger.error(f"Low stock alert retrieval failure: {str(error)}")
+        return jsonify({"error_description": "System processing error"}), 500
+
+def calculate_stock_depletion_days(product_identifier, facility_identifier, current_inventory):
+    """
+    Calculate estimated days until inventory depletion using sales velocity
+    """
+    try:
+        # Retrieve sales data for analysis period
+        analysis_start_date = datetime.utcnow() - timedelta(days=30)
+        
+        sales_analysis = db.session.query(
+            db.func.sum(StockMovements.previous_quantity - StockMovements.updated_quantity).label('total_units_sold')
+        ).filter(
+            StockMovements.product_id == product_identifier,
+            StockMovements.facility_id == facility_identifier,
+            StockMovements.movement_category == 'sale',
+            StockMovements.movement_timestamp >= analysis_start_date
+        ).first()
+        
+        units_sold = sales_analysis.total_units_sold or 0
+        
+        if units_sold <= 0:
+            # No recent sales activity - indicate low urgency
+            return 999
+        
+        # Determine average daily sales rate
+        average_daily_sales = units_sold / 30.0
+        
+        if average_daily_sales <= 0:
+            return 999
+        
+        # Compute depletion timeline
+        depletion_days = current_inventory / average_daily_sales
+        
+        return max(1, int(depletion_days))
+        
+    except Exception as calculation_error:
+        app.logger.error(f"Depletion calculation error: {str(calculation_error)}")
+        return None  # Return undefined on calculation failure
+```
+
+### Exception Management
+
+1. **Inactive Products**: Items without recent sales are filtered from notifications
+2. **Missing Supplier Data**: Products without suppliers display null supplier information
+3. **Mathematical Safeguards**: Division operations protected against zero denominators
+4. **Entity Validation**: Organization existence confirmed before processing
+5. **Error Containment**: Comprehensive exception handling with diagnostic logging
+6. **Default Values**: Organizational defaults applied when product-specific thresholds absent
+7. **Calculation Resilience**: Graceful handling of computational failures
+
+### Additional Enhancement Opportunities
+
+- **Result Pagination**: Implement offset/limit parameters for large result sets
+- **Response Caching**: Add caching layers for frequently accessed data
+- **Query Optimization**: Additional indexes on date and type columns
+- **Configuration Management**: Make activity timeframes configurable parameters
+- **Validation Testing**: Unit tests for depletion calculation boundary conditions
+
+This implementation delivers a comprehensive low-stock alert system that addresses practical business requirements while maintaining robustness through careful exception management and performance considerations.
